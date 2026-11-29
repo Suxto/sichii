@@ -56,6 +56,7 @@ namespace Service {
 
 namespace Account {
 class ProfileManager;
+enum class ProfileStorage;
 } // namespace Account
 
 namespace AM {
@@ -161,6 +162,7 @@ public:
     using CurrentBuildProcessID = std::array<u8, 0x20>;
 
     explicit System();
+    explicit System(Service::Account::ProfileStorage profile_storage);
 
     ~System();
 
@@ -240,6 +242,9 @@ public:
      * @returns True if the emulated system is powered on, otherwise false.
      */
     [[nodiscard]] bool IsPoweredOn() const;
+#ifdef HAS_HYPERVISOR
+    [[nodiscard]] bool IsHypervisorAllowedForLoad() const;
+#endif
 
     /// Prepare the core emulation for a reschedule
     void PrepareReschedule(u32 core_index);
@@ -397,6 +402,7 @@ public:
 
     [[nodiscard]] Service::Account::ProfileManager& GetProfileManager();
     [[nodiscard]] const Service::Account::ProfileManager& GetProfileManager() const;
+    [[nodiscard]] std::shared_ptr<Service::Account::ProfileManager> GetScratchProfileManager() const;
 
     [[nodiscard]] Core::Debugger& GetDebugger();
     [[nodiscard]] const Core::Debugger& GetDebugger() const;
@@ -443,6 +449,17 @@ public:
      * @param program_index Specifies the index within the application of the program to launch.
      */
     void ExecuteProgram(std::size_t program_index);
+
+    struct NewSessionLaunch {
+        u64 program_id{};
+        std::vector<std::vector<u8>> preselected_user_parameters{};
+        std::function<void()> on_rejected{};
+    };
+    using LaunchInNewSessionCallback = std::function<void(NewSessionLaunch)>;
+    void RegisterLaunchInNewSessionCallback(LaunchInNewSessionCallback&& callback);
+
+    /// Queues a launch in the frontend. False when it has no handoff callback.
+    bool LaunchInNewSession(NewSessionLaunch launch);
 
     [[nodiscard]] std::vector<std::vector<u8>>& GetUserChannel();
     [[nodiscard]] std::vector<std::vector<u8>>& GetGeneralChannel();
