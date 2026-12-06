@@ -3,11 +3,14 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <latch>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "common/page_table.h"
 #include "common/scope_exit.h"
@@ -115,11 +118,52 @@ struct TestImage : VideoCommon::ImageBase {
         REQUIRE(dest.size() >= gpu_bytes.size());
         std::ranges::copy(gpu_bytes, dest.begin());
     }
-    void UploadMemory(const TestAsyncBuffer&, std::span<const VideoCommon::BufferImageCopy>) {
+    void UploadMemory(const TestAsyncBuffer& map,
+                      std::span<const VideoCommon::BufferImageCopy> copies) {
         if (runtime == nullptr || !runtime->allow_cpu_uploads) {
             FAIL("Unexpected CPU decode upload");
         }
+        if (True(flags & VideoCommon::ImageFlagBits::SparseTiles)) {
+            constexpr u32 bytes_per_texel = 4;
+            gpu_bytes.resize(info.size.width * info.size.height * bytes_per_texel);
+            for (const auto& copy : copies) {
+                for (u32 y = 0; y < copy.image_extent.height; ++y) {
+                    const auto src =
+                        copy.buffer_offset + y * copy.buffer_row_length * bytes_per_texel;
+                    const auto dst =
+                        ((copy.image_offset.y + y) * info.size.width + copy.image_offset.x) *
+                        bytes_per_texel;
+                    std::ranges::copy(
+                        map.mapped_span.subspan(src, copy.image_extent.width * bytes_per_texel),
+                        gpu_bytes.begin() + dst);
+                }
+            }
+        }
         runtime->uploaded.push_back(gpu_addr);
+    }
+    bool BindTiles(std::span<const VideoCommon::LevelRect>) {
+        ++tile_bind_attempts;
+        return !std::exchange(refuse_next_tile_bind, false);
+    }
+    bool BackTilesWhole() {
+        if (!BindTiles({})) {
+            return false;
+        }
+        shares_zero_tile = false;
+        std::ranges::fill(gpu_bytes, 0);
+        return true;
+    }
+    bool SparseTilesShareZeroBlock() const {
+        return shares_zero_tile;
+    }
+    u32 SparseTileWidth() const {
+        return 16;
+    }
+    u32 SparseTileHeight() const {
+        return 8;
+    }
+    s32 SparseTailLevel() const {
+        return info.resources.levels;
     }
     bool ScaleUp(bool = false) {
         return false;
@@ -131,6 +175,9 @@ struct TestImage : VideoCommon::ImageBase {
     u64 allocation_tick{};
     std::vector<u8> gpu_bytes;
     std::shared_ptr<int> lifetime;
+    u32 tile_bind_attempts{};
+    bool refuse_next_tile_bind{};
+    bool shares_zero_tile{};
 };
 
 struct TestImageView : VideoCommon::ImageViewBase {
@@ -235,7 +282,7 @@ struct TextureCacheTestAccess {
         auto& channel = *cache.channel_state;
         auto& image = cache.slot_images[id];
         const auto view = cache.FindOrEmplaceImageView(id, ImageViewInfo{tic, 0});
-        image.xc2_lut_view = true;
+        image.xenoblade_gob_view = true;
         channel.image_views.emplace(tic, view);
         cache.image_view_descriptors[view].emplace_back(cache.current_channel_id, tic);
     }
@@ -263,6 +310,44 @@ struct TextureCacheTestAccess {
     template <class C>
     static auto& Image(C& cache, ImageId id) {
         return cache.slot_images[id];
+    }
+    template <class C>
+    static void PrepareRead(C& cache, ImageId id) {
+        cache.PrepareImage(id, false, false);
+    }
+    template <class C>
+    static void PrepareWrite(C& cache, ImageId id) {
+        cache.PrepareImage(id, true, false);
+    }
+    template <class C>
+    static void ScheduleDecode(C& cache, ImageId id, size_t bytes) {
+        cache.slot_images[id].flags |= ImageFlagBits::IsDecoding;
+        cache.slot_images[id].flags &= ~ImageFlagBits::CpuModified;
+        auto decode = std::make_unique<AsyncDecodeContext>();
+        decode->image_id = id;
+        auto* context = decode.get();
+        cache.async_decodes.push_back(std::move(decode));
+        cache.ScheduleAsyncDecode(context, bytes, {}, cache.slot_images[id].info, {});
+    }
+    template <class C>
+    static void QueueDecode(C& cache, ImageId id) {
+        auto& image = cache.slot_images[id];
+        image.flags &= ~ImageFlagBits::CpuModified;
+        image.flags |= ImageFlagBits::Converted | ImageFlagBits::ZeroFilled;
+        cache.QueueAsyncDecode(image, id);
+    }
+    template <class C>
+    static void BlockDecoder(C& cache, std::latch& release) {
+        cache.texture_decode_worker.QueueWork([&release] { release.wait(); });
+    }
+    template <class C>
+    static void WaitForDecodes(C& cache) {
+        cache.texture_decode_worker.WaitForRequests();
+    }
+    template <class C>
+    static void ApplyDecodes(C& cache) {
+        cache.TickAsyncDecode();
+        CHECK(cache.async_decodes.empty());
     }
     template <class C>
     static ImageViewId View(C& cache, ImageId id, ImageViewType type = ImageViewType::e2D) {
@@ -364,6 +449,162 @@ struct Fixture {
 };
 
 } // namespace
+
+TEST_CASE("A refused sparse tile bind leaves the upload pending for read-only preparation",
+          "[video_core][texture_cache][sparse_tile_retry]") {
+    using VideoCommon::ImageFlagBits;
+    constexpr GPUVAddr gpu_addr = 0x100000;
+    constexpr DAddr cpu_addr = 0x10000;
+    constexpr size_t gob_bytes = 512;
+    Fixture f;
+    auto& cache = *f.cache;
+    auto info = MakeInfo();
+    info.size = {32, 8, 1};
+    f.runtime.allow_cpu_uploads = true;
+    const auto id = Access::Insert(cache, info, gpu_addr, cpu_addr);
+    auto& image = Access::Image(cache, id);
+    image.flags |= ImageFlagBits::SparseTiles | ImageFlagBits::Unbacked;
+    cache.MarkStorageWrite(Access::View(cache, id));
+    REQUIRE(image.storage_written_levels == 1);
+    bool write_second_tile = false;
+    bool discover_all = false;
+    SECTION("The next prepare retries without a guest write") {}
+    SECTION("A disjoint guest write does not replace the pending range") {
+        write_second_tile = true;
+    }
+    SECTION("Full discovery reruns instead of saving the first discovery's ranges") {
+        discover_all = true;
+        write_second_tile = true;
+    }
+    if (discover_all) {
+        Tegra::Nx2SparseRegionCreated(gpu_addr, image.guest_size_bytes, gob_bytes);
+    } else {
+        image.flags &= ~ImageFlagBits::CpuModified;
+    }
+    SCOPE_EXIT {
+        if (discover_all) {
+            Tegra::Nx2SparseRegionDestroyed(gpu_addr);
+        }
+    };
+    const auto write = [&](size_t tile, u8 value) {
+        const size_t offset = tile * gob_bytes;
+        f.bytes[offset] = value;
+        if (discover_all) {
+            Tegra::Nx2SparseBlockWritten(gpu_addr, tile);
+        }
+        cache.WriteMemory(cpu_addr + offset, 1);
+    };
+    write(0, 0x11);
+    image.refuse_next_tile_bind = true;
+    Access::PrepareRead(cache, id);
+    REQUIRE(image.tile_bind_attempts == 1);
+    CHECK(f.runtime.uploaded.empty());
+    CHECK(True(image.flags & ImageFlagBits::CpuModified));
+    CHECK(image.load_tick == 0);
+    CHECK(image.storage_written_levels == 1);
+    if (discover_all) {
+        CHECK(image.dirty_ranges.empty());
+    } else {
+        CHECK(image.dirty_ranges == std::vector<std::pair<u64, u64>>{{0, 1}});
+    }
+
+    if (write_second_tile) {
+        write(1, 0x22);
+    }
+    Access::PrepareRead(cache, id);
+    CHECK(image.tile_bind_attempts == 2);
+    CHECK_FALSE(True(image.flags & ImageFlagBits::CpuModified));
+    CHECK(image.dirty_ranges.empty());
+    CHECK(image.load_tick == 1);
+    CHECK(image.storage_written_levels == 0);
+    REQUIRE(f.runtime.uploaded == std::vector<GPUVAddr>{gpu_addr});
+    CHECK(image.gpu_bytes.at(0) == 0x11);
+    CHECK(image.gpu_bytes.at(16 * 4) == (write_second_tile ? 0x22 : 0));
+}
+
+TEST_CASE("A successful sparse reload while preparing a GPU write consumes the pending upload",
+          "[video_core][texture_cache][sparse_tile_retry]") {
+    using VideoCommon::ImageFlagBits;
+    constexpr GPUVAddr gpu_addr = 0x100000;
+    constexpr DAddr cpu_addr = 0x10000;
+    constexpr size_t gob_bytes = 512;
+    Fixture f;
+    auto& cache = *f.cache;
+    auto info = MakeInfo();
+    info.size = {32, 8, 1};
+    f.runtime.allow_cpu_uploads = true;
+    const auto id = Access::Insert(cache, info, gpu_addr, cpu_addr);
+    auto& image = Access::Image(cache, id);
+    image.flags |= ImageFlagBits::SparseTiles | ImageFlagBits::Unbacked;
+    image.flags &= ~ImageFlagBits::CpuModified;
+    image.shares_zero_tile = true;
+    cache.MarkStorageWrite(Access::View(cache, id));
+    REQUIRE(image.storage_written_levels == 1);
+    Tegra::Nx2SparseRegionCreated(gpu_addr, image.guest_size_bytes, gob_bytes);
+    SCOPE_EXIT { Tegra::Nx2SparseRegionDestroyed(gpu_addr); };
+    Tegra::Nx2SparseBlockWritten(gpu_addr, 0);
+    f.bytes[0] = 0x11;
+    cache.WriteMemory(cpu_addr, 1);
+
+    image.refuse_next_tile_bind = true;
+    Access::PrepareWrite(cache, id);
+    REQUIRE_FALSE(image.shares_zero_tile);
+    REQUIRE(image.tile_bind_attempts == 3);
+    REQUIRE(f.runtime.uploaded == std::vector<GPUVAddr>{gpu_addr});
+    REQUIRE(image.gpu_bytes.at(0) == 0x11);
+    CHECK_FALSE(True(image.flags & ImageFlagBits::CpuModified));
+    CHECK(True(image.flags & ImageFlagBits::GpuModified));
+    CHECK(image.dirty_ranges.empty());
+    CHECK(image.load_tick == 1);
+    CHECK(image.storage_written_levels == 0);
+
+    image.gpu_bytes.at(0) = 0x33;
+    Access::PrepareRead(cache, id);
+    CHECK(image.tile_bind_attempts == 3);
+    CHECK(f.runtime.uploaded == std::vector<GPUVAddr>{gpu_addr});
+    CHECK(image.gpu_bytes.at(0) == 0x33);
+}
+
+TEST_CASE("Async texture allocation failure retires without uploading",
+          "[video_core][texture_cache][async_decode_oom]") {
+    using VideoCommon::ImageFlagBits;
+    std::latch release{1};
+    Fixture f;
+    auto& cache = *f.cache;
+    auto info = MakeInfo();
+    info.format = VideoCore::Surface::PixelFormat::ASTC_2D_4X4_UNORM;
+    info.size = {4, 4, 1};
+    f.bytes[0] = 0xFC;
+    f.bytes[1] = 0xFD;
+    f.runtime.allow_cpu_uploads = true;
+    const auto id = Access::Insert(cache, info, 0x100000, 0x10000);
+    auto target = id;
+
+    {
+        Access::BlockDecoder(cache, release);
+        SCOPE_EXIT { release.count_down(); };
+        Access::ScheduleDecode(cache, id, std::numeric_limits<size_t>::max());
+        SECTION("A later decode for another image still uploads") {
+            target = Access::Insert(cache, info, 0x104000, 0x14000);
+        }
+        SECTION("A newer decode for the same image supersedes the failure") {}
+        SECTION("Deletion cancels the failed job before slot reuse") {
+            Access::Delete(cache, id);
+            REQUIRE(Access::Insert(cache, info, 0x108000, 0x18000) == id);
+            target = Access::Insert(cache, info, 0x104000, 0x14000);
+            Access::Image(cache, id).flags &= ~ImageFlagBits::CpuModified;
+        }
+        Access::QueueDecode(cache, target);
+    }
+    Access::WaitForDecodes(cache);
+    Access::ApplyDecodes(cache);
+    CHECK(f.runtime.uploaded == std::vector<GPUVAddr>{Access::Image(cache, target).gpu_addr});
+    CHECK_FALSE(True(Access::Image(cache, target).flags & ImageFlagBits::IsDecoding));
+    CHECK_FALSE(True(Access::Image(cache, target).flags & ImageFlagBits::CpuModified));
+    CHECK_FALSE(True(Access::Image(cache, id).flags & ImageFlagBits::IsDecoding));
+    const bool retry = target != id && Access::Image(cache, id).gpu_addr == 0x100000;
+    CHECK(True(Access::Image(cache, id).flags & ImageFlagBits::CpuModified) == retry);
+}
 
 TEST_CASE("Async image downloads and the delete tick both hold the image alive",
           "[video_core][texture_cache][image_lifetime]") {
@@ -606,7 +847,7 @@ TEST_CASE("Hinted BC7 lookup waits for GPU-written native overlap bytes",
     }
 }
 
-TEST_CASE("Cached XC2 LUT layout is invalidated by a conflicting write",
+TEST_CASE("Cached Xenoblade LUT layout is invalidated by a conflicting write",
           "[video_core][texture_cache][gob_layout]") {
     using namespace VideoCommon;
     using namespace Tegra::Texture;
@@ -614,7 +855,11 @@ TEST_CASE("Cached XC2 LUT layout is invalidated by a conflicting write",
     Fixture f;
     const u64 saved_program_id = Settings::GetCurrentProgramID();
     SCOPE_EXIT { Settings::SetCurrentProgramID(saved_program_id); };
-    Settings::SetCurrentProgramID(Xc2ProgramId);
+    const auto program_id =
+        GENERATE(0x0400E95004038001ULL, 0x0400FF500E34A001ULL, 0x0400453019AA8001ULL,
+                 0x0100453019AA8000ULL);
+    CAPTURE(program_id);
+    Settings::SetCurrentProgramID(program_id);
     constexpr GPUVAddr gpu_addr = 0x100000;
     constexpr DAddr cpu_addr = 0x10000;
     TICEntry tic{};
@@ -806,4 +1051,13 @@ TEST_CASE("A clear refreshes a target bound at a slot it does not name and a 3D 
     regs.rt[0].address_low = static_cast<u32>(volume_addr);
     regs.rt[1].address_low = 0;
     CHECK(clear(volume_bound, 0) == std::vector<GPUVAddr>{volume_addr});
+}
+
+TEST_CASE("The Xenoblade GOB selector covers XC2, DE and X",
+          "[video_core][texture_cache][gob_layout]") {
+    CHECK(VideoCommon::UsesXenobladeLutLayout(0x0400E95004038001ULL));
+    CHECK(VideoCommon::UsesXenobladeLutLayout(0x0400FF500E34A001ULL));
+    CHECK(VideoCommon::UsesXenobladeLutLayout(0x0400453019AA8001ULL));
+    CHECK(VideoCommon::UsesXenobladeLutLayout(0x0100453019AA8000ULL));
+    CHECK_FALSE(VideoCommon::UsesXenobladeLutLayout(0x0400C3F00006E000ULL));
 }

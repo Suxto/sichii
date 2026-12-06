@@ -204,3 +204,16 @@ Files: .patch/sdl3-hdrumble/*
 Copyright: 2026 Three-Dola
 License: Zlib
 Comment: RenHDrum SDL3 HD Rumble patches, https://github.com/trzz1214/RenHDrum/tree/main/integrations/sdl3/sdl3-patches
+
+Files: dist/qt_themes/lichii/spotlight/svg/*
+       dist/qt_themes/lichii/spotlight/icons/*
+Copyright: 2023 Phosphor Icons
+License: MIT
+
+Files: dist/qt_themes/lichii/spotlight/fonts/Lexend-*.ttf
+Copyright: 2018 The Lexend Project Authors (https://github.com/googlefonts/lexend)
+License: OFL-1.1
+
+Files: dist/qt_themes/lichii/spotlight/fonts/CalSans-*.ttf
+Copyright: 2021 The Cal Sans Project Authors (https://github.com/calcom/font)
+License: OFL-1.1
