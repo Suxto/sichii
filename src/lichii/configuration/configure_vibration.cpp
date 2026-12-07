@@ -105,7 +105,7 @@ ConfigureVibration::ConfigureVibration(QWidget* parent, Core::HID::HIDCore& hid_
             dialog.ApplyConfiguration();
         }
     });
-    ui->verticalLayout->addWidget(hd_rumble_button);
+    ui->mainLayout->insertWidget(ui->mainLayout->indexOf(ui->buttonBoxVibration), hd_rumble_button);
     hd_rumble_button->setVisible(InputCommon::IsRenHDrumBuilt());
 
     RetranslateUI();
